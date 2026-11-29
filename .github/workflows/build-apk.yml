@@ -1,0 +1,205 @@
+name: Build Offline MUSIC APK
+on:
+push:
+branches: [ main, master ]
+workflow_dispatch:
+jobs:
+build-android-apk:
+runs-on: ubuntu-latest
+steps:
+- name: Checkout Repository
+uses: actions/checkout@v4
+- name: Setup Node.js
+uses: actions/setup-node@v4
+with:
+node-version: '20'
+- name: Setup Java 17
+uses: actions/setup-java@v4
+with:
+distribution: 'temurin'
+java-version: '17'
+- name: Prepare Offline Web Bundle
+run: |
+mkdir -p www/vendor
+cp index.html www/index.html
+curl -sL "https://cdn.tailwindcss.com" -o www/vendor/tailwind.js
+curl -sL "https://cdnjs.cloudflare.com/ajax/libs/jsmediatags/3.9.5/jsmediatags.min.js" -o www/vendor/jsmediatags.min.js
+sed -i 's|https://cdn.tailwindcss.com|./vendor/tailwind.js|g' www/index.html
+sed -i 's|https://cdnjs.cloudflare.com/ajax/libs/jsmediatags/3.9.5/jsmediatags.min.js|./vendor/jsmediatags.min.js|g' www/index.html
+- name: Initialize Capacitor Android Project
+run: |
+npm init -y
+npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+npx cap init MUSIC com.offline.musicplayer --web-dir www
+npx cap add android
+- name: Add Audio Permissions & Native MediaStore Auto-Scanner
+run: |
+MANIFEST="android/app/src/main/AndroidManifest.xml"
+sed -i 's|<application|<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application|' "$MANIFEST"
+PKG_DIR="android/app/src/main/java/com/offline/musicplayer"
+mkdir -p "$PKG_DIR"
+cat << 'EOF' > "$PKG_DIR/DeviceMusicScannerPlugin.java"
+package com.offline.musicplayer;
+import android.Manifest;
+import android.content.ContentResolver;
+import android.content.ContentUris;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.util.Size;
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+@CapacitorPlugin(
+name = "DeviceMusicScanner",
+permissions = {
+@Permission(alias = "audio", strings = { Manifest.permission.READ_MEDIA_AUDIO }),
+@Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE })
+}
+)
+public class DeviceMusicScannerPlugin extends Plugin {
+@PluginMethod
+public void scanAllAudio(PluginCall call) {
+String permAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ? "audio" : "storage";
+if (getPermissionState(permAlias) != PermissionState.GRANTED) {
+requestPermissionForAlias(permAlias, call, "audioPermsCallback");
+return;
+}
+performScan(call);
+}
+@PermissionCallback
+private void audioPermsCallback(PluginCall call) {
+String permAlias = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ? "audio" : "storage";
+if (getPermissionState(permAlias) == PermissionState.GRANTED) {
+performScan(call);
+} else {
+JSObject ret = new JSObject();
+ret.put("songs", new JSArray());
+call.resolve(ret);
+}
+}
+private void performScan(PluginCall call) {
+getBridge().execute(() -> {
+JSArray songs = new JSArray();
+ContentResolver resolver = getContext().getContentResolver();
+Uri collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+String[] projection = new String[]{
+MediaStore.Audio.Media._ID,
+MediaStore.Audio.Media.TITLE,
+MediaStore.Audio.Media.ARTIST,
+MediaStore.Audio.Media.ALBUM,
+MediaStore.Audio.Media.DURATION,
+MediaStore.Audio.Media.DATA,
+MediaStore.Audio.Media.DISPLAY_NAME,
+MediaStore.Audio.Media.SIZE,
+MediaStore.Audio.Media.DATE_ADDED
+};
+String selection = MediaStore.Audio.Media.IS_MUSIC + " != 0";
+String sortOrder = MediaStore.Audio.Media.DATE_ADDED + " DESC";
+try (Cursor cursor = resolver.query(collection, projection, selection, null, sortOrder)) {
+if (cursor != null) {
+int idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID);
+int titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE);
+int artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST);
+int albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM);
+int durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION);
+int dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA);
+int nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME);
+int sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE);
+int dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED);
+while (cursor.moveToNext()) {
+long id = cursor.getLong(idCol);
+long durationMs = cursor.getLong(durCol);
+if (durationMs < 5000) continue;
+Uri contentUri = ContentUris.withAppendedId(collection, id);
+String filePath = cursor.getString(dataCol);
+String folder = "Music";
+if (filePath != null) {
+File parent = new File(filePath).getParentFile();
+if (parent != null) folder = parent.getName();
+}
+JSObject song = new JSObject();
+song.put("mediaStoreId", String.valueOf(id));
+song.put("uri", contentUri.toString());
+song.put("filePath", filePath != null ? filePath : "");
+song.put("title", cursor.getString(titleCol));
+song.put("artist", cursor.getString(artistCol));
+song.put("album", cursor.getString(albumCol));
+song.put("durationSec", durationMs / 1000.0);
+song.put("fileName", cursor.getString(nameCol));
+song.put("size", cursor.getLong(sizeCol));
+song.put("dateAddedMs", cursor.getLong(dateCol) * 1000L);
+song.put("folder", folder);
+String coverBase64 = extractCoverThumbnail(resolver, contentUri, filePath);
+if (coverBase64 != null) song.put("coverBase64", coverBase64);
+songs.put(song);
+}
+}
+} catch (Exception ignored) {}
+JSObject ret = new JSObject();
+ret.put("songs", songs);
+call.resolve(ret);
+});
+}
+private String extractCoverThumbnail(ContentResolver resolver, Uri uri, String filePath) {
+try {
+Bitmap bmp = null;
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+try {
+bmp = resolver.loadThumbnail(uri, new Size(256, 256), null);
+} catch (Exception ignored) {}
+}
+if (bmp == null && filePath != null) {
+MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+mmr.setDataSource(filePath);
+byte[] art = mmr.getEmbeddedPicture();
+mmr.release();
+if (art != null) {
+bmp = android.graphics.BitmapFactory.decodeByteArray(art, 0, art.length);
+}
+}
+if (bmp != null) {
+ByteArrayOutputStream out = new ByteArrayOutputStream();
+bmp.compress(Bitmap.CompressFormat.JPEG, 75, out);
+return "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+}
+} catch (Exception ignored) {}
+return null;
+}
+}
+EOF
+cat << 'EOF' > "$PKG_DIR/MainActivity.java"
+package com.offline.musicplayer;
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+public class MainActivity extends BridgeActivity {
+@Override
+public void onCreate(Bundle savedInstanceState) {
+registerPlugin(DeviceMusicScannerPlugin.class);
+super.onCreate(savedInstanceState);
+}
+}
+EOF
+npx cap sync android
+- name: Build Debug APK
+run: |
+cd android
+chmod +x gradlew
+./gradlew assembleDebug
+- name: Upload Built APK
+uses: actions/upload-artifact@v4
+with:
+name: MUSIC-Offline-Player-APK
+path: android/app/build/outputs/apk/debug/app-debug.apk
